@@ -152,9 +152,15 @@ class TestMilestone3(unittest.TestCase):
                     mask_bottom_subtitles=(layout == "TRACK"),
                 )
                 meta = probe_media(out, cfg.ffprobe_bin)
-                self.assertEqual(meta.width, TARGET_WIDTH, msg=f"Layout {layout} width mismatch")
-                self.assertEqual(meta.height, TARGET_HEIGHT, msg=f"Layout {layout} height mismatch")
-
+               if layout == "ORIGINAL":
+                    self.assertEqual(meta.width, 1280, msg=f"Layout {layout} width mismatch")
+                    self.assertEqual(meta.height, 720, msg=f"Layout {layout} height mismatch")
+                elif layout == "INSTA_FB_4_5":
+                    self.assertEqual(meta.width, 1080, msg=f"Layout {layout} width mismatch")
+                    self.assertEqual(meta.height, 1350, msg=f"Layout {layout} height mismatch")
+                else:
+                    self.assertEqual(meta.width, TARGET_WIDTH, msg=f"Layout {layout} width mismatch")
+                    self.assertEqual(meta.height, TARGET_HEIGHT, msg=f"Layout {layout} height mismatch")
     def test_editor_transcript_recut_and_dirty_scene_rerender(self) -> None:
         cfg = load_runtime_config()
         assert cfg.ffmpeg_bin and cfg.ffprobe_bin
