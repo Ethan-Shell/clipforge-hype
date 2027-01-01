@@ -1,0 +1,5 @@
+# Place target-triple-named binaries here before running `tauri build`:
+# - clipforge-backend-<target-triple>[.exe]
+# - ffmpeg-<target-triple>[.exe]
+# - ffprobe-<target-triple>[.exe]
+# - yt-dlp-<target-triple>[.exe]

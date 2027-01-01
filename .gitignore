@@ -1,0 +1,26 @@
+# Dependencies
+node_modules/
+.venv/
+.build-venv/
+venv/
+__pycache__/
+*.pyc
+*.pyo
+
+# Build artifacts
+dist/
+build/
+src-tauri/target/
+src-tauri/gen/
+
+# Bundled binaries (downloaded by scripts/build_desktop.*)
+src-tauri/binaries/*
+!src-tauri/binaries/.gitkeep
+
+# Local data & env
+.env
+*.db
+*.db-shm
+*.db-wal
+.DS_Store
+Thumbs.db
