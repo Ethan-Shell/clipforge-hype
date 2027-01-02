@@ -484,8 +484,8 @@ def create_app(config: RuntimeConfig | None = None) -> FastAPI:
             if not clip:
                 raise HTTPException(status_code=404, detail="Clip not found")
             proj = conn.execute("SELECT * FROM projects WHERE id=?", (clip["project_id"],)).fetchone()
-        if not proj or not proj["local_video_path"] or not cfg.ffmpeg_bin:
-            raise HTTPException(status_code=400, detail="Source video or ffmpeg unavailable")
+        if not proj or not cfg.ffmpeg_bin:
+            raise HTTPException(status_code=400, detail="Project or ffmpeg unavailable")
 
         max_dur = float(proj["duration_sec"] or 0.0)
         start_t = max(0.0, float(req.start_time))
@@ -493,15 +493,43 @@ def create_app(config: RuntimeConfig | None = None) -> FastAPI:
         if end_t <= start_t + 0.5:
             raise HTTPException(status_code=400, detail="End time must be at least 0.5s after start time.")
 
+        edit_state = json.loads(clip["edit_state_json"] or "{}") if clip["edit_state_json"] else {}
+        src_video = proj["local_video_path"]
+        render_start = start_t
+        render_end = end_t
+
+        if edit_state.get("fast_url_slice") and proj["source_type"] == "url":
+            raw_slice = Path(str(edit_state.get("raw_slice_path") or ""))
+            s_off = float(edit_state.get("slice_offset_sec") or 0.0)
+            s_end = float(edit_state.get("slice_end_sec") or 0.0)
+            if not raw_slice.is_file() or start_t < s_off or end_t > s_end:
+                from backend.pipeline.ingest import download_url_section
+                new_off = max(0.0, start_t - 15.0)
+                new_end = min(max_dur, end_t + 15.0) if max_dur > 0 else (end_t + 15.0)
+                if not raw_slice.name:
+                    raw_slice = Path(clip["output_path"]).with_name(f"{clip_id}_raw.mp4")
+                download_url_section(proj["source_uri"], cfg, raw_slice, new_off, new_end)
+                s_off, s_end = new_off, new_end
+                edit_state.update({
+                    "raw_slice_path": str(raw_slice),
+                    "slice_offset_sec": round(s_off, 3),
+                    "slice_end_sec": round(s_end, 3),
+                })
+            src_video = str(raw_slice)
+            render_start = max(0.0, start_t - s_off)
+            render_end = max(render_start + 0.5, end_t - s_off)
+        elif not src_video:
+            raise HTTPException(status_code=400, detail="Source video unavailable")
+
         mode = req.frame_mode.upper().strip()
         try:
-            plan = analyze_reframe_plan(proj["local_video_path"], start_t, end_t, layout=mode)
+            plan = analyze_reframe_plan(src_video, render_start, render_end, layout=mode)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
         out_path = Path(clip["output_path"])
         render_reframed_clip(
-            proj["local_video_path"],
+            src_video,
             out_path,
             plan,
             ffmpeg_bin=cfg.ffmpeg_bin,
@@ -512,8 +540,8 @@ def create_app(config: RuntimeConfig | None = None) -> FastAPI:
         )
         with get_db(cfg.db_path) as conn:
             conn.execute(
-                "UPDATE clips SET start_time=?, end_time=?, layout=?, caption_preset='none', hook_text='' WHERE id=?",
-                (round(start_t, 3), round(end_t, 3), mode, clip_id),
+                "UPDATE clips SET start_time=?, end_time=?, layout=?, caption_preset='none', hook_text='', edit_state_json=? WHERE id=?",
+                (round(start_t, 3), round(end_t, 3), mode, json.dumps(edit_state), clip_id),
             )
         return {
             "id": clip_id,
