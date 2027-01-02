@@ -262,7 +262,208 @@ def ingest_url(
 
     return probe_media(downloaded[0], config.ffprobe_bin)
 
+def _ffmpeg_location_arg(ffmpeg_bin: str | None) -> list[str]:
+    if not ffmpeg_bin:
+        return []
+    ffmpeg_path = Path(ffmpeg_bin)
+    ffmpeg_loc = (
+        str(ffmpeg_path.parent)
+        if ffmpeg_path.name.lower() in ("ffmpeg", "ffmpeg.exe")
+        else str(ffmpeg_path)
+    )
+    return ["--ffmpeg-location", ffmpeg_loc]
 
+
+def _format_ytdlp_timestamp(seconds: float) -> str:
+    sec = max(0.0, float(seconds))
+    h = int(sec // 3600)
+    m = int((sec % 3600) // 60)
+    s = sec - h * 3600 - m * 60
+    return f"{h:02d}:{m:02d}:{s:05.2f}"
+
+
+def fetch_url_metadata(url: str, config: RuntimeConfig) -> dict[str, Any]:
+    """Fetch video metadata (duration, chapters, YouTube Most Replayed heatmap) with zero media download."""
+    if not config.ytdlp_bin:
+        raise RuntimeError("yt-dlp binary is not available.")
+    safe_url = validate_video_url(url)
+    cmd = validate_subprocess_args(
+        [
+            config.ytdlp_bin,
+            "--no-playlist",
+            "--skip-download",
+            "--dump-single-json",
+            "--no-warnings",
+            "--",
+            safe_url,
+        ]
+    )
+    res = subprocess.run(
+        cmd,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=60,
+        check=False,
+        **subprocess_no_window_kwargs(),
+    )
+    if res.returncode != 0 or not res.stdout.strip():
+        raise RuntimeError(f"yt-dlp metadata fetch failed: {res.stderr.strip()[:300] or 'empty response'}")
+    data = json.loads(res.stdout)
+    heatmap_raw = data.get("heatmap") or []
+    heatmap = [
+        {
+            "start_time": float(item.get("start_time", 0.0)),
+            "end_time": float(item.get("end_time", 0.0)),
+            "value": float(item.get("value", 0.0)),
+        }
+        for item in heatmap_raw
+        if isinstance(item, dict) and item.get("value") is not None
+    ]
+    chapters_raw = data.get("chapters") or []
+    chapters = [
+        {
+            "start_time": float(ch.get("start_time", 0.0)),
+            "end_time": float(ch.get("end_time", 0.0)),
+            "title": str(ch.get("title", "")).strip(),
+        }
+        for ch in chapters_raw
+        if isinstance(ch, dict)
+    ]
+    return {
+        "title": str(data.get("title") or "Untitled Video"),
+        "duration_sec": float(data.get("duration") or 0.0),
+        "width": int(data.get("width") or 1920),
+        "height": int(data.get("height") or 1080),
+        "fps": float(data.get("fps") or 30.0),
+        "heatmap": heatmap,
+        "chapters": chapters,
+        "extractor": str(data.get("extractor_key") or data.get("extractor") or ""),
+    }
+
+
+def download_url_audio_only(
+    url: str,
+    config: RuntimeConfig,
+    project_id: str | None = None,
+    on_progress: Callable[[float, str], None] | None = None,
+) -> Path:
+    """Download only the smallest audio stream (~100x smaller than 1080p video) for fast hype scanning."""
+    if not config.ytdlp_bin:
+        raise RuntimeError("yt-dlp binary is not available.")
+    safe_url = validate_video_url(url)
+    pid = project_id or uuid.uuid4().hex[:12]
+    dest_dir = config.media_dir / pid
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    out_template = str(dest_dir / "audio_scan.%(ext)s")
+
+    raw_cmd = [
+        config.ytdlp_bin,
+        "--no-playlist",
+        "--newline",
+        "-f",
+        "worstaudio[ext=m4a]/worstaudio/ba[abr<=64]/ba",
+        "-o",
+        out_template,
+    ]
+    raw_cmd.extend(_ffmpeg_location_arg(config.ffmpeg_bin))
+    raw_cmd.extend(["--", safe_url])
+    cmd = validate_subprocess_args(raw_cmd)
+
+    proc = subprocess.Popen(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        **subprocess_no_window_kwargs(),
+    )
+    assert proc.stdout is not None
+    lines: list[str] = []
+    for line in proc.stdout:
+        lines.append(line.strip())
+        if on_progress:
+            match = PROGRESS_RE.search(line)
+            if match:
+                on_progress(float(match.group(1)), f"Scanning audio track ({match.group(1)}%)")
+    ret = proc.wait()
+    if ret != 0:
+        tail = "\n".join(lines[-5:])
+        raise RuntimeError(f"yt-dlp audio-only download failed ({ret}): {tail}")
+
+    candidates = sorted(
+        (p for p in dest_dir.glob("audio_scan.*") if p.is_file() and p.suffix.lower() not in (".part", ".ytdl")),
+        key=lambda p: p.stat().st_mtime,
+        reverse=True,
+    )
+    if not candidates:
+        raise RuntimeError("yt-dlp audio-only download produced no file.")
+    return candidates[0]
+
+
+def download_url_section(
+    url: str,
+    config: RuntimeConfig,
+    output_path: str | Path,
+    start_time: float,
+    end_time: float,
+    on_progress: Callable[[float, str], None] | None = None,
+) -> MediaMetadata:
+    """Download ONLY a specific time range [start_time, end_time] in 1080p MP4 via yt-dlp --download-sections."""
+    if not config.ytdlp_bin:
+        raise RuntimeError("yt-dlp binary is not available.")
+    safe_url = validate_video_url(url)
+    out_file = Path(output_path)
+    out_file.parent.mkdir(parents=True, exist_ok=True)
+    if out_file.exists():
+        out_file.unlink()
+
+    start_s = _format_ytdlp_timestamp(start_time)
+    end_s = _format_ytdlp_timestamp(end_time)
+    section_spec = f"*{start_s}-{end_s}"
+
+    raw_cmd = [
+        config.ytdlp_bin,
+        "--no-playlist",
+        "--newline",
+        "--download-sections",
+        section_spec,
+        "--force-keyframes-at-cuts",
+        "-f",
+        "bv*[height<=1080][ext=mp4]+ba[ext=m4a]/b[height<=1080][ext=mp4]/bv*[height<=1080]+ba/b",
+        "--merge-output-format",
+        "mp4",
+        "-o",
+        str(out_file),
+    ]
+    raw_cmd.extend(_ffmpeg_location_arg(config.ffmpeg_bin))
+    raw_cmd.extend(["--", safe_url])
+    cmd = validate_subprocess_args(raw_cmd)
+
+    proc = subprocess.Popen(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        **subprocess_no_window_kwargs(),
+    )
+    assert proc.stdout is not None
+    lines: list[str] = []
+    for line in proc.stdout:
+        lines.append(line.strip())
+        if on_progress:
+            match = PROGRESS_RE.search(line)
+            if match:
+                on_progress(float(match.group(1)), f"Downloading clip slice ({match.group(1)}%)")
+    ret = proc.wait()
+    if ret != 0 or not out_file.exists():
+        tail = "\n".join(lines[-5:])
+        raise RuntimeError(f"yt-dlp section download failed ({ret}): {tail}")
+    return probe_media(out_file, config.ffprobe_bin)
 def update_ytdlp(ytdlp_bin: str | None) -> dict[str, Any]:
     """Run yt-dlp's built-in self-updater (-U) for the in-app one-click updater."""
     if not ytdlp_bin:
