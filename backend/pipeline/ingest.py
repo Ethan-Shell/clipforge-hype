@@ -430,7 +430,6 @@ def download_url_section(
         "--newline",
         "--download-sections",
         section_spec,
-        "--force-keyframes-at-cuts",
         "-f",
         "bv*[height<=1080][ext=mp4]+ba[ext=m4a]/b[height<=1080][ext=mp4]/bv*[height<=1080]+ba/b",
         "--merge-output-format",
