@@ -312,65 +312,19 @@ class JobManager:
             return False
 
         _check_cancel()
-        clip_dir = self.config.media_dir / project_id / "clips"
-        clip_dir.mkdir(parents=True, exist_ok=True)
-        total_clips = len(scored_clips)
-
-        # Step 2: Download ONLY winning clip slices (with +/-30s buffer) and render directly
-        for idx, c in enumerate(scored_clips):
-            _check_cancel()
+        # Step 2 (Instant Preview): Save hype moments as pending so user can preview in-app
+        # and download/render ONLY the clips they actually want.
+        for c in scored_clips:
             clip_id = uuid.uuid4().hex[:12]
-            slice_start = max(0.0, float(c["start_time"]) - buffer_sec)
-            slice_end = min(duration_sec, float(c["end_time"]) + buffer_sec)
-            base_pct = 40.0 + (idx / total_clips) * 55.0
-            elapsed = time.time() - started
-            eta = round((elapsed / max(0.05, base_pct / 100.0)) - elapsed, 1)
-
-            self._update_job(
-                job_id,
-                stage="reframe",
-                progress=base_pct,
-                eta_sec=max(0.0, eta),
-                log_line=f"Downloading slice {idx + 1}/{total_clips}: {c['title']}",
-            )
-            raw_slice = clip_dir / f"{clip_id}_raw.mp4"
-            download_url_section(url, self.config, raw_slice, slice_start, slice_end)
-            _check_cancel()
-
-            local_start = max(0.0, float(c["start_time"]) - slice_start)
-            local_end = max(local_start + 1.0, float(c["end_time"]) - slice_start)
-            plan = analyze_reframe_plan(raw_slice, local_start, local_end, layout=default_frame_mode)
-            out_mp4 = clip_dir / f"{clip_id}.mp4"
-            assert self.config.ffmpeg_bin is not None
-
-            self._update_job(
-                job_id,
-                stage="reframe",
-                progress=base_pct + (25.0 / total_clips),
-                log_line=f"Rendering clip {idx + 1}/{total_clips} ({default_frame_mode}): {c['title']}",
-            )
-            render_reframed_clip(
-                video_path=raw_slice,
-                output_path=out_mp4,
-                plan=plan,
-                ffmpeg_bin=self.config.ffmpeg_bin,
-                encoder=self.hardware.selected_encoder,
-                ass_path=None,
-                fonts_dir=None,
-                mask_bottom_subtitles=False,
-            )
-
-            edit_state = {
+            edits_meta = {
                 "fast_url_slice": True,
-                "raw_slice_path": str(raw_slice),
-                "slice_offset_sec": round(slice_start, 3),
-                "slice_end_sec": round(slice_end, 3),
+                "source_url": url,
             }
             with get_db(self.config.db_path) as conn:
                 conn.execute(
                     """INSERT INTO clips (id, project_id, job_id, title, hook_text, virality_score, reason,
-                       start_time, end_time, suggested_tags_json, layout, caption_preset, output_path, edit_state_json, status)
-                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'ready')""",
+                       start_time, end_time, suggested_tags_json, layout, caption_preset, edits_json, output_path, status)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', 'pending')""",
                     (
                         clip_id,
                         project_id,
@@ -384,8 +338,7 @@ class JobManager:
                         json.dumps(c.get("suggested_tags", [])),
                         default_frame_mode,
                         "none",
-                        str(out_mp4),
-                        json.dumps(edit_state),
+                        json.dumps(edits_meta),
                     ),
                 )
 
@@ -395,7 +348,7 @@ class JobManager:
             stage="captions",
             progress=100.0,
             eta_sec=0.0,
-            log_line=f"Fast URL Mode complete: {len(scored_clips)} clips ready without full video download!",
+            log_line=f"Found {len(scored_clips)} hype moments! Open Clips Gallery to preview & download only the ones you want.",
         )
         return True
 
