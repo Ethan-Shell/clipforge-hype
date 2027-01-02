@@ -272,7 +272,6 @@ def create_app(config: RuntimeConfig | None = None) -> FastAPI:
 
     # --- Clips & Interactive Editor ---
     @app.get("/api/clips", dependencies=[Depends(verify_session_token)])
-   @app.get("/api/clips", dependencies=[Depends(verify_session_token)])
     def list_clips(project_id: str | None = None) -> list[dict[str, Any]]:
         with get_db(cfg.db_path) as conn:
             if project_id:
