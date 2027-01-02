@@ -272,14 +272,22 @@ def create_app(config: RuntimeConfig | None = None) -> FastAPI:
 
     # --- Clips & Interactive Editor ---
     @app.get("/api/clips", dependencies=[Depends(verify_session_token)])
+   @app.get("/api/clips", dependencies=[Depends(verify_session_token)])
     def list_clips(project_id: str | None = None) -> list[dict[str, Any]]:
         with get_db(cfg.db_path) as conn:
             if project_id:
                 rows = conn.execute(
-                    "SELECT * FROM clips WHERE project_id=? ORDER BY virality_score DESC", (project_id,)
+                    """SELECT c.*, p.source_type, p.source_uri
+                       FROM clips c JOIN projects p ON p.id = c.project_id
+                       WHERE c.project_id=? ORDER BY c.virality_score DESC""",
+                    (project_id,),
                 ).fetchall()
             else:
-                rows = conn.execute("SELECT * FROM clips ORDER BY created_at DESC LIMIT 100").fetchall()
+                rows = conn.execute(
+                    """SELECT c.*, p.source_type, p.source_uri
+                       FROM clips c JOIN projects p ON p.id = c.project_id
+                       ORDER BY c.created_at DESC LIMIT 100"""
+                ).fetchall()
             return [
                 {
                     "id": r["id"],
@@ -296,6 +304,8 @@ def create_app(config: RuntimeConfig | None = None) -> FastAPI:
                     "caption_preset": r["caption_preset"],
                     "output_path": r["output_path"],
                     "status": r["status"],
+                    "source_type": r["source_type"],
+                    "source_uri": r["source_uri"],
                 }
                 for r in rows
             ]
@@ -477,6 +487,68 @@ def create_app(config: RuntimeConfig | None = None) -> FastAPI:
             )
         return {"id": clip_id, "kept_segments": kept, "output_path": str(out_path)}
 
+    @app.post("/api/clips/{clip_id}/materialize", dependencies=[Depends(verify_session_token)])
+    def materialize_clip(clip_id: str) -> dict[str, Any]:
+        """Download ONLY this clip's fast slice (+/-10s buffer) and render it on demand."""
+        with get_db(cfg.db_path) as conn:
+            clip = conn.execute("SELECT * FROM clips WHERE id=?", (clip_id,)).fetchone()
+            if not clip:
+                raise HTTPException(status_code=404, detail="Clip not found")
+            proj = conn.execute("SELECT * FROM projects WHERE id=?", (clip["project_id"],)).fetchone()
+        if not proj or not cfg.ffmpeg_bin:
+            raise HTTPException(status_code=400, detail="Project or ffmpeg unavailable")
+
+        start_t = float(clip["start_time"])
+        end_t = float(clip["end_time"])
+        max_dur = float(proj["duration_sec"] or 0.0)
+        mode = str(clip["layout"] or "BLUR_9_16").upper().strip()
+
+        clip_dir = cfg.media_dir / clip["project_id"] / "clips"
+        clip_dir.mkdir(parents=True, exist_ok=True)
+        out_path = Path(clip["output_path"]) if clip["output_path"] else (clip_dir / f"{clip_id}.mp4")
+        raw_slice = clip_dir / f"{clip_id}_raw.mp4"
+
+        edits_meta = json.loads(clip["edits_json"] or "{}") if clip["edits_json"] else {}
+        if proj["source_type"] == "url":
+            from backend.pipeline.ingest import download_url_section
+            buffer_sec = 10.0
+            slice_start = max(0.0, start_t - buffer_sec)
+            slice_end = min(max_dur, end_t + buffer_sec) if max_dur > 0 else (end_t + buffer_sec)
+            download_url_section(proj["source_uri"], cfg, raw_slice, slice_start, slice_end)
+            src_video = str(raw_slice)
+            render_start = max(0.0, start_t - slice_start)
+            render_end = max(render_start + 0.5, end_t - slice_start)
+            edits_meta.update({
+                "fast_url_slice": True,
+                "source_url": proj["source_uri"],
+                "raw_slice_path": str(raw_slice),
+                "slice_offset_sec": round(slice_start, 3),
+                "slice_end_sec": round(slice_end, 3),
+            })
+        else:
+            src_video = proj["local_video_path"]
+            if not src_video:
+                raise HTTPException(status_code=400, detail="Source video unavailable")
+            render_start, render_end = start_t, end_t
+
+        plan = analyze_reframe_plan(src_video, render_start, render_end, layout=mode)
+        render_reframed_clip(
+            src_video,
+            out_path,
+            plan,
+            ffmpeg_bin=cfg.ffmpeg_bin,
+            encoder=_hw().selected_encoder,
+            ass_path=None,
+            fonts_dir=None,
+            mask_bottom_subtitles=False,
+        )
+        with get_db(cfg.db_path) as conn:
+            conn.execute(
+                "UPDATE clips SET output_path=?, edits_json=?, status='ready' WHERE id=?",
+                (str(out_path), json.dumps(edits_meta), clip_id),
+            )
+        return {"id": clip_id, "status": "ready", "output_path": str(out_path)}
+
     @app.post("/api/clips/{clip_id}/render-edit", dependencies=[Depends(verify_session_token)])
     def render_edit_clip(clip_id: str, req: RenderEditRequest) -> dict[str, Any]:
         with get_db(cfg.db_path) as conn:
@@ -493,7 +565,7 @@ def create_app(config: RuntimeConfig | None = None) -> FastAPI:
         if end_t <= start_t + 0.5:
             raise HTTPException(status_code=400, detail="End time must be at least 0.5s after start time.")
 
-        edit_state = json.loads(clip["edit_state_json"] or "{}") if clip["edit_state_json"] else {}
+        edit_state = json.loads(clip["edits_json"] or "{}") if clip["edits_json"] else {}
         src_video = proj["local_video_path"]
         render_start = start_t
         render_end = end_t
@@ -507,7 +579,7 @@ def create_app(config: RuntimeConfig | None = None) -> FastAPI:
                 new_off = max(0.0, start_t - 15.0)
                 new_end = min(max_dur, end_t + 15.0) if max_dur > 0 else (end_t + 15.0)
                 if not raw_slice.name:
-                    raw_slice = Path(clip["output_path"]).with_name(f"{clip_id}_raw.mp4")
+                    raw_slice = cfg.media_dir / clip["project_id"] / "clips" / f"{clip_id}_raw.mp4"
                 download_url_section(proj["source_uri"], cfg, raw_slice, new_off, new_end)
                 s_off, s_end = new_off, new_end
                 edit_state.update({
@@ -527,7 +599,9 @@ def create_app(config: RuntimeConfig | None = None) -> FastAPI:
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-        out_path = Path(clip["output_path"])
+        clip_dir = cfg.media_dir / clip["project_id"] / "clips"
+        clip_dir.mkdir(parents=True, exist_ok=True)
+        out_path = Path(clip["output_path"]) if clip["output_path"] else (clip_dir / f"{clip_id}.mp4")
         render_reframed_clip(
             src_video,
             out_path,
@@ -540,8 +614,8 @@ def create_app(config: RuntimeConfig | None = None) -> FastAPI:
         )
         with get_db(cfg.db_path) as conn:
             conn.execute(
-                "UPDATE clips SET start_time=?, end_time=?, layout=?, caption_preset='none', hook_text='', edit_state_json=? WHERE id=?",
-                (round(start_t, 3), round(end_t, 3), mode, json.dumps(edit_state), clip_id),
+                "UPDATE clips SET start_time=?, end_time=?, layout=?, caption_preset='none', hook_text='', edits_json=?, output_path=?, status='ready' WHERE id=?",
+                (round(start_t, 3), round(end_t, 3), mode, json.dumps(edit_state), str(out_path), clip_id),
             )
         return {
             "id": clip_id,
