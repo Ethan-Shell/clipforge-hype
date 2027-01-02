@@ -141,7 +141,105 @@ def detect_audio_hype_peaks(
     peaks.sort(key=lambda p: p["hype"], reverse=True)
     return peaks
 
+def detect_heatmap_hype_peaks(
+    heatmap: list[dict[str, float]],
+    video_duration: float,
+    max_clips: int = 8,
+    min_duration: float = 15.0,
+    max_duration: float = 60.0,
+    min_separation_sec: float = 60.0,
+) -> list[dict[str, Any]]:
+    """Rank top hype moments directly from YouTube's Most Replayed heatmap (instant, zero download)."""
+    if not heatmap or video_duration <= 0:
+        return []
 
+    target_dur = max(min_duration, min(max_duration, 35.0))
+    pre_roll = min(8.0, target_dur * 0.25)
+
+    ranked = sorted(
+        (h for h in heatmap if float(h.get("value", 0.0)) > 0.0),
+        key=lambda h: float(h.get("value", 0.0)),
+        reverse=True,
+    )
+    if not ranked:
+        return []
+
+    max_val = max(float(ranked[0].get("value", 1.0)), 1e-6)
+    selected: list[dict[str, Any]] = []
+    for item in ranked:
+        peak_center = (float(item.get("start_time", 0.0)) + float(item.get("end_time", 0.0))) / 2.0
+        if any(abs(peak_center - s["_center"]) < min_separation_sec for s in selected):
+            continue
+        start_t = max(0.0, peak_center - pre_roll)
+        end_t = min(video_duration, start_t + target_dur)
+        if end_t - start_t < min(min_duration, max(5.0, video_duration * 0.5)):
+            start_t = max(0.0, end_t - target_dur)
+        if end_t <= start_t + 1.0:
+            continue
+        score = int(round(65 + 34 * (float(item.get("value", 0.0)) / max_val)))
+        mm, ss = divmod(int(round(peak_center)), 60)
+        hh, mm = divmod(mm, 60)
+        stamp = f"{hh}:{mm:02d}:{ss:02d}" if hh > 0 else f"{mm}:{ss:02d}"
+        selected.append(
+            {
+                "_center": peak_center,
+                "title": f"Most Replayed #{len(selected) + 1} ({stamp})",
+                "hook_text": "",
+                "virality_score": max(0, min(100, score)),
+                "reason": f"YouTube Most Replayed peak at {stamp}",
+                "start_time": round(start_t, 3),
+                "end_time": round(end_t, 3),
+                "suggested_tags": ["music", "hype", "live", "shorts"],
+            }
+        )
+        if len(selected) >= max_clips:
+            break
+
+    for s in selected:
+        s.pop("_center", None)
+    selected.sort(key=lambda c: c["virality_score"], reverse=True)
+    return selected
+
+
+def build_clips_from_peaks(
+    peaks: list[dict[str, float]],
+    video_duration: float,
+    max_clips: int = 8,
+    min_duration: float = 15.0,
+    max_duration: float = 60.0,
+) -> list[dict[str, Any]]:
+    """Convert audio energy peaks into ready-to-slice clip windows."""
+    if not peaks or video_duration <= 0:
+        return []
+    target_dur = max(min_duration, min(max_duration, 35.0))
+    pre_roll = min(8.0, target_dur * 0.25)
+    clips: list[dict[str, Any]] = []
+    for p in peaks[:max_clips]:
+        t = float(p.get("time", 0.0))
+        start_t = max(0.0, t - pre_roll)
+        end_t = min(video_duration, start_t + target_dur)
+        if end_t - start_t < min(min_duration, max(5.0, video_duration * 0.5)):
+            start_t = max(0.0, end_t - target_dur)
+        if end_t <= start_t + 1.0:
+            continue
+        hype = float(p.get("hype", 0.5))
+        score = int(round(62 + 37 * max(0.0, min(1.0, hype))))
+        mm, ss = divmod(int(round(t)), 60)
+        hh, mm = divmod(mm, 60)
+        stamp = f"{hh}:{mm:02d}:{ss:02d}" if hh > 0 else f"{mm}:{ss:02d}"
+        clips.append(
+            {
+                "title": f"Hype Drop #{len(clips) + 1} ({stamp})",
+                "hook_text": "",
+                "virality_score": max(0, min(100, score)),
+                "reason": f"Audio energy peak at {stamp} (hype={hype:.2f})",
+                "start_time": round(start_t, 3),
+                "end_time": round(end_t, 3),
+                "suggested_tags": ["music", "drop", "hype", "shorts"],
+            }
+        )
+    clips.sort(key=lambda c: c["virality_score"], reverse=True)
+    return clips
 def extract_json_payload(raw_text: str) -> Any:
     """Extract and repair JSON from an LLM response (handles markdown fences & trailing commas)."""
     text = raw_text.strip()
