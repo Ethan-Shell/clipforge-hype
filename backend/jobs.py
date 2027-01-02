@@ -15,9 +15,21 @@ from backend.config import RuntimeConfig, get_bundle_root
 from backend.db import get_db
 from backend.pipeline.captions import CaptionStyle, write_ass_file
 from backend.pipeline.hardware import HardwareProfile
-from backend.pipeline.ingest import ingest_local_file, ingest_url
+from backend.pipeline.ingest import (
+    MediaMetadata,
+    download_url_audio_only,
+    download_url_section,
+    fetch_url_metadata,
+    ingest_local_file,
+    ingest_url,
+)
 from backend.pipeline.layout_picker import pick_layout
-from backend.pipeline.moments import detect_moments
+from backend.pipeline.moments import (
+    build_clips_from_peaks,
+    detect_audio_hype_peaks,
+    detect_heatmap_hype_peaks,
+    detect_moments,
+)
 from backend.pipeline.reframe import analyze_reframe_plan, render_reframed_clip
 from backend.pipeline.scenes import detect_scenes
 from backend.pipeline.transcribe import transcribe_video
@@ -182,6 +194,211 @@ class JobManager:
         worker.start()
         return self.get_job(job_id) or {"id": job_id, "project_id": project_id, "status": "queued"}
 
+    def _run_fast_url_pipeline(
+        self,
+        job_id: str,
+        project_id: str,
+        opts: dict[str, Any],
+        started: float,
+        _check_cancel: Any,
+    ) -> bool:
+        """Fast URL Mode: find hype peaks via YouTube heatmap or tiny audio-only scan, then download ONLY winning slices."""
+        url = str(opts["source_uri"])
+        max_clips = int(opts.get("max_clips", 8))
+        min_duration = float(opts.get("min_duration", 15.0))
+        max_duration = float(opts.get("max_duration", 60.0))
+        default_frame_mode = str(opts.get("layout_override") or "BLUR_9_16")
+        buffer_sec = 30.0
+
+        self._update_job(
+            job_id,
+            status="running",
+            stage="ingest",
+            progress=6.0,
+            log_line="Fast URL Mode: reading video metadata & replay heatmap (no HD download)...",
+        )
+        try:
+            info = fetch_url_metadata(url, self.config)
+        except Exception as exc:
+            self._update_job(
+                job_id,
+                stage="ingest",
+                progress=8.0,
+                log_line=f"Fast metadata lookup unavailable ({exc}); falling back to standard download.",
+            )
+            return False
+
+        duration_sec = float(info.get("duration_sec") or 0.0)
+        if duration_sec <= 0:
+            return False
+
+        with get_db(self.config.db_path) as conn:
+            conn.execute(
+                """UPDATE projects SET title=?, duration_sec=?, width=?, height=?, fps=?,
+                   updated_at=strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id=?""",
+                (
+                    str(info.get("title") or "Untitled Video")[:120],
+                    duration_sec,
+                    int(info.get("width") or 1920),
+                    int(info.get("height") or 1080),
+                    float(info.get("fps") or 30.0),
+                    project_id,
+                ),
+            )
+        _check_cancel()
+
+        # Step 1: Discover hype timestamps without downloading full HD video
+        scored_clips = detect_heatmap_hype_peaks(
+            info.get("heatmap") or [],
+            video_duration=duration_sec,
+            max_clips=max_clips,
+            min_duration=min_duration,
+            max_duration=max_duration,
+            min_separation_sec=max(45.0, min(180.0, duration_sec / max(max_clips * 3, 1))),
+        )
+        if scored_clips:
+            self._update_job(
+                job_id,
+                stage="moments",
+                progress=32.0,
+                log_line=f"Found {len(scored_clips)} hype peaks instantly from YouTube Most Replayed heatmap.",
+            )
+        else:
+            self._update_job(
+                job_id,
+                stage="ingest",
+                progress=12.0,
+                log_line="No heatmap found — downloading tiny audio-only stream for hype detection...",
+            )
+
+            def _on_audio_pct(pct: float, msg: str) -> None:
+                mapped = round(12.0 + (min(100.0, pct) / 100.0) * 18.0, 1)
+                self._update_job(job_id, stage="ingest", progress=mapped, log_line=msg)
+
+            try:
+                audio_path = download_url_audio_only(url, self.config, project_id=project_id, on_progress=_on_audio_pct)
+            except Exception as exc:
+                self._update_job(
+                    job_id,
+                    stage="ingest",
+                    progress=14.0,
+                    log_line=f"Audio-only scan unavailable ({exc}); falling back to standard download.",
+                )
+                return False
+            _check_cancel()
+
+            self._update_job(job_id, stage="moments", progress=34.0, log_line="Scanning audio track for beat drops & crowd surges...")
+            peaks = detect_audio_hype_peaks(
+                audio_path,
+                ffmpeg_bin=self.config.ffmpeg_bin,
+                window_sec=2.0 if duration_sec > 3600 else 1.0,
+                top_k=max_clips,
+                min_separation_sec=max(30.0, min(120.0, duration_sec / max(max_clips * 3, 1))),
+            )
+            scored_clips = build_clips_from_peaks(
+                peaks,
+                video_duration=duration_sec,
+                max_clips=max_clips,
+                min_duration=min_duration,
+                max_duration=max_duration,
+            )
+            try:
+                audio_path.unlink(missing_ok=True)
+            except Exception:
+                pass
+
+        if not scored_clips:
+            self._update_job(job_id, stage="moments", progress=38.0, log_line="No hype peaks found via fast scan; falling back to standard download.")
+            return False
+
+        _check_cancel()
+        clip_dir = self.config.media_dir / project_id / "clips"
+        clip_dir.mkdir(parents=True, exist_ok=True)
+        total_clips = len(scored_clips)
+
+        # Step 2: Download ONLY winning clip slices (with +/-30s buffer) and render directly
+        for idx, c in enumerate(scored_clips):
+            _check_cancel()
+            clip_id = uuid.uuid4().hex[:12]
+            slice_start = max(0.0, float(c["start_time"]) - buffer_sec)
+            slice_end = min(duration_sec, float(c["end_time"]) + buffer_sec)
+            base_pct = 40.0 + (idx / total_clips) * 55.0
+            elapsed = time.time() - started
+            eta = round((elapsed / max(0.05, base_pct / 100.0)) - elapsed, 1)
+
+            self._update_job(
+                job_id,
+                stage="reframe",
+                progress=base_pct,
+                eta_sec=max(0.0, eta),
+                log_line=f"Downloading slice {idx + 1}/{total_clips}: {c['title']}",
+            )
+            raw_slice = clip_dir / f"{clip_id}_raw.mp4"
+            download_url_section(url, self.config, raw_slice, slice_start, slice_end)
+            _check_cancel()
+
+            local_start = max(0.0, float(c["start_time"]) - slice_start)
+            local_end = max(local_start + 1.0, float(c["end_time"]) - slice_start)
+            plan = analyze_reframe_plan(raw_slice, local_start, local_end, layout=default_frame_mode)
+            out_mp4 = clip_dir / f"{clip_id}.mp4"
+            assert self.config.ffmpeg_bin is not None
+
+            self._update_job(
+                job_id,
+                stage="reframe",
+                progress=base_pct + (25.0 / total_clips),
+                log_line=f"Rendering clip {idx + 1}/{total_clips} ({default_frame_mode}): {c['title']}",
+            )
+            render_reframed_clip(
+                video_path=raw_slice,
+                output_path=out_mp4,
+                plan=plan,
+                ffmpeg_bin=self.config.ffmpeg_bin,
+                encoder=self.hardware.selected_encoder,
+                ass_path=None,
+                fonts_dir=None,
+                mask_bottom_subtitles=False,
+            )
+
+            edit_state = {
+                "fast_url_slice": True,
+                "raw_slice_path": str(raw_slice),
+                "slice_offset_sec": round(slice_start, 3),
+                "slice_end_sec": round(slice_end, 3),
+            }
+            with get_db(self.config.db_path) as conn:
+                conn.execute(
+                    """INSERT INTO clips (id, project_id, job_id, title, hook_text, virality_score, reason,
+                       start_time, end_time, suggested_tags_json, layout, caption_preset, output_path, edit_state_json, status)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'ready')""",
+                    (
+                        clip_id,
+                        project_id,
+                        job_id,
+                        c["title"],
+                        "",
+                        int(c["virality_score"]),
+                        c.get("reason", ""),
+                        float(c["start_time"]),
+                        float(c["end_time"]),
+                        json.dumps(c.get("suggested_tags", [])),
+                        default_frame_mode,
+                        "none",
+                        str(out_mp4),
+                        json.dumps(edit_state),
+                    ),
+                )
+
+        self._update_job(
+            job_id,
+            status="completed",
+            stage="captions",
+            progress=100.0,
+            eta_sec=0.0,
+            log_line=f"Fast URL Mode complete: {len(scored_clips)} clips ready without full video download!",
+        )
+        return True
+
     def _run_pipeline(
         self,
         job_id: str,
@@ -196,6 +413,11 @@ class JobManager:
                 raise InterruptedError("Job cancelled by user.")
 
         try:
+            # Fast URL Mode: skip full multi-hour video download for URLs
+            if opts.get("source_type") == "url" and opts.get("fast_url_mode", True):
+                if self._run_fast_url_pipeline(job_id, project_id, opts, started, _check_cancel):
+                    return
+
             # Stage 1: Ingest
             self._update_job(job_id, status="running", stage="ingest", progress=5.0, log_line="Starting ingest...")
             last_ingest_pct = [0.0]
