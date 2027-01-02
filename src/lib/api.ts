@@ -73,6 +73,10 @@ export interface ClipRecord {
   caption_preset: string;
   output_path: string;
   status: string;
+  output_path: string;
+  status: string;
+  source_type?: string;
+  source_uri?: string;
 }
 
 export interface WordItem {
@@ -196,6 +200,10 @@ export async function subscribeJobEvents(
 
 export const fetchClips = () => apiFetch<ClipRecord[]>("/api/clips");
 export const fetchClipDetail = (clipId: string) => apiFetch<ClipDetail>(`/api/clips/${clipId}`);
+export const materializeClip = (clipId: string) =>
+  apiFetch<{ id: string; status: string; output_path: string }>(`/api/clips/${clipId}/materialize`, {
+    method: "POST",
+  });
 export const exportClip = (clipId: string) =>
   apiFetch<{ exported_path: string }>(`/api/clips/${clipId}/export`, { method: "POST" });
 export const duplicateClip = (clipId: string) =>
