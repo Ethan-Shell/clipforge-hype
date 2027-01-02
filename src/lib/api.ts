@@ -73,8 +73,6 @@ export interface ClipRecord {
   caption_preset: string;
   output_path: string;
   status: string;
-  output_path: string;
-  status: string;
   source_type?: string;
   source_uri?: string;
 }
